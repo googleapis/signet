@@ -13,6 +13,7 @@
 #    limitations under the License.
 require "spec_helper"
 require "signet/oauth_2/client"
+require "base64"
 require "openssl"
 require "jwt"
 require "date"
@@ -25,6 +26,31 @@ end
 
 def build_form_encoded_response payload
   [200, { "Content-Type" => "application/json; charset=utf-8" }, Addressable::URI.form_encode(payload)]
+end
+
+def build_test_certificate subject, key, issuer_cert: nil, issuer_key: nil, serial: 1
+  cert = OpenSSL::X509::Certificate.new
+  cert.version = 2
+  cert.serial = serial
+  cert.subject = OpenSSL::X509::Name.parse subject
+  cert.issuer = issuer_cert ? issuer_cert.subject : cert.subject
+  cert.public_key = key
+  cert.not_before = Time.now - 3600
+  cert.not_after = Time.now + 3600
+  extensions = OpenSSL::X509::ExtensionFactory.new issuer_cert || cert, cert
+  cert.add_extension extensions.create_extension("basicConstraints", issuer_cert ? "CA:FALSE" : "CA:TRUE", true)
+  cert.sign issuer_key || key, OpenSSL::Digest.new("SHA256")
+  cert
+end
+
+def build_test_crl issuer_cert, issuer_key
+  crl = OpenSSL::X509::CRL.new
+  crl.version = 1
+  crl.issuer = issuer_cert.subject
+  crl.last_update = Time.now - 3600
+  crl.next_update = Time.now + 3600
+  crl.sign issuer_key, OpenSSL::Digest.new("SHA256")
+  crl
 end
 
 describe Signet::OAuth2::Client, "unconfigured" do
@@ -1303,5 +1329,236 @@ describe Signet::OAuth2::Client, "configured for id tokens" do
     end
     @client.fetch_access_token! connection: connection
     expect(@client.id_token).to eq "12345id"
+  end
+end
+
+describe Signet::OAuth2::Client, "#decoded_id_token" do
+  before :all do
+    @provider_key = OpenSSL::PKey::RSA.new 2048
+    @other_key = OpenSSL::PKey::RSA.new 2048
+    @ec_key = OpenSSL::PKey::EC.generate "prime256v1"
+    @jwk = JWT::JWK.new @provider_key
+    @ec_jwk = JWT::JWK.new @ec_key
+    @jwks = { keys: [@jwk.export, @ec_jwk.export] }
+    root_key = OpenSSL::PKey::RSA.new 2048
+    root = build_test_certificate "/CN=Signet Test Root", root_key
+    @leaf = build_test_certificate(
+      "/CN=Signet Test Leaf", @provider_key,
+      issuer_cert: root, issuer_key: root_key, serial: 2
+    )
+    @untrusted_leaf = build_test_certificate "/CN=Signet Test Untrusted", @other_key, serial: 3
+    @x5c = { root_certificates: [root], crls: [build_test_crl(root, root_key)] }
+  end
+
+  let(:now) { Time.now.to_i }
+  let :claims do
+    {
+      "iss" => "https://idp.example.com",
+      "aud" => "client-12345",
+      "sub" => "user-1",
+      "iat" => now,
+      "exp" => now + 3600
+    }
+  end
+  let(:client) { Signet::OAuth2::Client.new client_id: "client-12345" }
+
+  def encode_rs256 payload, key: @provider_key, header: { kid: @jwk.kid }
+    JWT.encode payload, key, "RS256", header
+  end
+
+  def encode_es256 payload, key: @ec_key, header: { kid: @ec_jwk.kid }
+    JWT.encode payload, key, "ES256", header
+  end
+
+  def encode_x5c payload, key:, cert:
+    JWT.encode payload, key, "RS256", { x5c: [Base64.strict_encode64(cert.to_der)] }
+  end
+
+  def encode_hs256_raw payload, secret, header: { "alg" => "HS256", "kid" => @jwk.kid }
+    signing_input = [header, payload].map do |part|
+      Base64.urlsafe_encode64 JSON.generate(part), padding: false
+    end.join "."
+    signature = OpenSSL::HMAC.digest "SHA256", secret, signing_input
+    "#{signing_input}.#{Base64.urlsafe_encode64 signature, padding: false}"
+  end
+
+  describe "valid tokens" do
+    it "verifies and decodes a token with a jwks hash" do
+      client.id_token = encode_rs256 claims
+      expect(client.decoded_id_token(nil, jwks: @jwks)).to eq claims
+    end
+
+    it "verifies and decodes a token with a jwks loader" do
+      calls = 0
+      loader = lambda do |_options|
+        calls += 1
+        @jwks
+      end
+      client.id_token = encode_rs256 claims
+      expect(client.decoded_id_token(nil, jwks: loader)).to eq claims
+      expect(calls).to be >= 1
+    end
+
+    it "verifies and decodes a token with x5c options" do
+      client.id_token = encode_x5c claims, key: @provider_key, cert: @leaf
+      expect(client.decoded_id_token(nil, x5c: @x5c)).to eq claims
+    end
+
+    it "verifies and decodes a token with a positional public key" do
+      client.id_token = encode_rs256 claims
+      expect(client.decoded_id_token(@provider_key.public_key)).to eq claims
+    end
+
+    it "verifies and decodes a token with a keyfinder block" do
+      client.id_token = encode_rs256 claims
+      payload = client.decoded_id_token { |_header| @provider_key.public_key }
+      expect(payload).to eq claims
+    end
+
+    it "honors symbol algorithms option with jwks" do
+      client.id_token = encode_es256 claims
+      expect(client.decoded_id_token(nil, jwks: @jwks, algorithms: ["ES256"])).to eq claims
+    end
+
+    it "honors symbol algorithms option with a positional key" do
+      client.id_token = encode_es256 claims
+      expect(client.decoded_id_token(@ec_key, algorithms: ["ES256"])).to eq claims
+    end
+
+    it "honors string algorithms option with jwks" do
+      client.id_token = encode_es256 claims
+      expect(client.decoded_id_token(nil, jwks: @jwks, "algorithms" => ["ES256"])).to eq claims
+    end
+
+    it "defaults to HS256 when the client has a string signing key" do
+      secret = "s" * 32
+      hs_client = Signet::OAuth2::Client.new client_id: "client-12345", signing_key: secret
+      hs_client.id_token = JWT.encode claims, secret, "HS256"
+      expect(hs_client.decoded_id_token(secret)).to eq claims
+    end
+  end
+
+  describe "invalid tokens" do
+    it "rejects a token signed with a different key when given jwks" do
+      client.id_token = encode_rs256 claims, key: @other_key
+      expect { client.decoded_id_token nil, jwks: @jwks }.to raise_error(JWT::VerificationError)
+    end
+
+    it "rejects a token signed with a different key when given a jwks loader" do
+      calls = 0
+      loader = lambda do |_options|
+        calls += 1
+        @jwks
+      end
+      client.id_token = encode_rs256 claims, key: @other_key
+      expect { client.decoded_id_token nil, jwks: loader }.to raise_error(JWT::VerificationError)
+      expect(calls).to be >= 1
+    end
+
+    it "rejects an expired token when given jwks" do
+      client.id_token = encode_rs256 claims.merge("exp" => now - 3600)
+      expect { client.decoded_id_token nil, jwks: @jwks }.to raise_error(JWT::ExpiredSignature)
+    end
+
+    it "rejects a token with alg none when given jwks" do
+      client.id_token = JWT.encode claims, nil, "none", { kid: @jwk.kid }
+      expect { client.decoded_id_token nil, jwks: @jwks }.to raise_error(JWT::IncorrectAlgorithm)
+    end
+
+    it "rejects an HS256 token signed with the RSA public key PEM when given jwks" do
+      client.id_token = encode_hs256_raw claims, @provider_key.public_key.to_pem
+      expect { client.decoded_id_token nil, jwks: @jwks }.to raise_error(JWT::IncorrectAlgorithm)
+    end
+
+    it "rejects a token signed with an untrusted certificate when given x5c" do
+      client.id_token = encode_x5c claims, key: @other_key, cert: @untrusted_leaf
+      expect { client.decoded_id_token nil, x5c: @x5c }.to raise_error(JWT::VerificationError)
+    end
+
+    it "rejects an RS256 token when algorithms only allows ES256" do
+      client.id_token = encode_rs256 claims
+      expect { client.decoded_id_token nil, jwks: @jwks, algorithms: ["ES256"] }.to raise_error(JWT::IncorrectAlgorithm)
+    end
+
+    it "rejects an ES256 token when no algorithm option overrides the RS256 default" do
+      client.id_token = encode_es256 claims
+      expect { client.decoded_id_token nil, jwks: @jwks }.to raise_error(JWT::IncorrectAlgorithm)
+    end
+
+    it "rejects invalid or expired tokens with a positional key or keyfinder block" do
+      client.id_token = encode_rs256 claims, key: @other_key
+      expect { client.decoded_id_token @provider_key.public_key }.to raise_error(JWT::VerificationError)
+      expect { client.decoded_id_token { |_header| @provider_key.public_key } }.to raise_error(JWT::VerificationError)
+
+      client.id_token = encode_rs256 claims.merge("exp" => now - 3600)
+      expect { client.decoded_id_token @provider_key.public_key }.to raise_error(JWT::ExpiredSignature)
+      expect { client.decoded_id_token { |_header| @provider_key.public_key } }.to raise_error(JWT::ExpiredSignature)
+    end
+  end
+
+  describe "unusable key options" do
+    it "raises JWT::DecodeError when jwks is nil" do
+      client.id_token = encode_rs256 claims
+      expect { client.decoded_id_token nil, jwks: nil }.to raise_error(JWT::DecodeError)
+    end
+
+    it "raises JWT::DecodeError when x5c is nil" do
+      client.id_token = encode_rs256 claims
+      expect { client.decoded_id_token nil, x5c: nil }.to raise_error(JWT::DecodeError)
+    end
+
+    it "raises JWT::DecodeError when jwks is passed as a string key" do
+      client.id_token = encode_rs256 claims
+      expect { client.decoded_id_token nil, "jwks" => @jwks }.to raise_error(JWT::DecodeError)
+    end
+
+    it "raises JWT::DecodeError when x5c is passed as a string key" do
+      client.id_token = encode_x5c claims, key: @provider_key, cert: @leaf
+      expect { client.decoded_id_token nil, "x5c" => @x5c }.to raise_error(JWT::DecodeError)
+    end
+
+    it "raises JWT::DecodeError when jwks has no keys" do
+      client.id_token = encode_rs256 claims
+      expect { client.decoded_id_token nil, jwks: { keys: [] } }.to raise_error(JWT::DecodeError)
+    end
+
+    it "raises JWT::DecodeError when token kid is not in jwks" do
+      client.id_token = encode_rs256 claims, header: { kid: "unknown-kid" }
+      expect { client.decoded_id_token nil, jwks: @jwks }.to raise_error(JWT::DecodeError)
+    end
+  end
+
+  describe "options hash handling" do
+    it "does not modify the caller options hash" do
+      client.id_token = encode_rs256 claims
+      options = { jwks: @jwks }
+      client.decoded_id_token nil, options
+      expect(options).to eq({ jwks: @jwks })
+    end
+
+    it "accepts a frozen options hash" do
+      client.id_token = encode_rs256 claims
+      options = { jwks: @jwks }.freeze
+      expect(client.decoded_id_token(nil, options)).to eq claims
+    end
+  end
+
+  describe "backward compatibility" do
+    it "decodes without verification when no key source is given" do
+      expired_claims = claims.merge "exp" => now - 3600
+      client.id_token = encode_rs256 expired_claims, key: @other_key
+      expect(client.decoded_id_token).to eq expired_claims
+      expect(client.decoded_id_token(nil, verify_expiration: false)).to eq expired_claims
+    end
+
+    it "does not enable verification for non-key options" do
+      client.id_token = encode_rs256 claims, key: @other_key
+      expect(client.decoded_id_token(nil, algorithms: ["RS256"])).to eq claims
+    end
+
+    it "still checks audience after verifying with jwks" do
+      client.id_token = encode_rs256 claims.merge("aud" => "other-client")
+      expect { client.decoded_id_token nil, jwks: @jwks }.to raise_error(Signet::UnsafeOperationError)
+    end
   end
 end
