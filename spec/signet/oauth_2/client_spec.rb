@@ -752,6 +752,165 @@ describe Signet::OAuth2::Client, "configured for Google userinfo API" do
     stubs.verify_stubbed_calls
   end
 
+  it "should not modify Faraday.default_connection when using basic authorization" do
+    @client.client_id = "client-id-12345"
+    @client.client_secret = "client-key-12345"
+    @client.refresh_token = "54321"
+    expected_auth = "Basic #{Base64.strict_encode64("#{@client.client_id}:#{@client.client_secret}")}"
+    stubs = Faraday::Adapter::Test::Stubs.new do |stub|
+      stub.post("https://oauth2.googleapis.com/token") do |env|
+        expect(env[:body]).to eq("grant_type=refresh_token&refresh_token=#{@client.refresh_token}")
+        expect(env.request_headers["Authorization"]).to eq(expected_auth)
+        build_json_response(
+          "access_token"  => "12345",
+          "refresh_token" => "54321",
+          "expires_in"    => "3600"
+        )
+      end
+      stub.get("https://example.com/resource") do |env|
+        expect(env.request_headers.key?("Authorization")).to be false
+        [200, {}, "ok"]
+      end
+    end
+    original_connection = Faraday.default_connection
+    test_connection = Faraday.new do |builder|
+      builder.adapter(:test, stubs)
+    end
+    handlers_before = test_connection.builder.handlers.dup
+    begin
+      Faraday.default_connection = test_connection
+      @client.fetch_access_token!(use_basic_auth: true)
+      Faraday.get("https://example.com/resource")
+      expect(Faraday.default_connection.builder.handlers).to eq(handlers_before)
+      stubs.verify_stubbed_calls
+    ensure
+      Faraday.default_connection = original_connection
+    end
+  end
+
+  it "should not modify a custom connection or its handlers when using basic authorization" do
+    @client.client_id = "client-id-12345"
+    @client.client_secret = "client-key-12345"
+    @client.refresh_token = "54321"
+    expected_auth = "Basic #{Base64.strict_encode64("#{@client.client_id}:#{@client.client_secret}")}"
+    stubs = Faraday::Adapter::Test::Stubs.new do |stub|
+      stub.post("https://oauth2.googleapis.com/token") do |env|
+        expect(env[:body]).to eq("grant_type=refresh_token&refresh_token=#{@client.refresh_token}")
+        expect(env.request_headers["Authorization"]).to eq(expected_auth)
+        build_json_response(
+          "access_token"  => "12345",
+          "refresh_token" => "54321",
+          "expires_in"    => "3600"
+        )
+      end
+      stub.get("https://example.com/resource") do |env|
+        expect(env.request_headers.key?("Authorization")).to be false
+        [200, {}, "ok"]
+      end
+    end
+    connection = Faraday.new do |builder|
+      builder.adapter(:test, stubs)
+    end
+    handlers_before = connection.builder.handlers.dup
+    @client.fetch_access_token!(
+      connection:     connection,
+      use_basic_auth: true
+    )
+    connection.get("https://example.com/resource")
+    expect(connection.builder.handlers).to eq(handlers_before)
+    stubs.verify_stubbed_calls
+  end
+
+  it "should allow repeated token refreshes with updated credentials on the same connection" do
+    @client.client_id = "client-id-12345"
+    @client.client_secret = "client-key-first"
+    @client.refresh_token = "54321"
+    first_auth = "Basic #{Base64.strict_encode64("#{@client.client_id}:client-key-first")}"
+    second_auth = "Basic #{Base64.strict_encode64("#{@client.client_id}:client-key-second")}"
+    received_auth_headers = []
+    stubs = Faraday::Adapter::Test::Stubs.new do |stub|
+      stub.post("/token") do |env|
+        received_auth_headers << env.request_headers["Authorization"]
+        build_json_response(
+          "access_token"  => "12345",
+          "refresh_token" => "54321",
+          "expires_in"    => "3600"
+        )
+      end
+    end
+    connection = Faraday.new(url: "https://oauth2.googleapis.com") do |builder|
+      builder.adapter(:test, stubs)
+    end
+    @client.fetch_access_token!(
+      connection:     connection,
+      use_basic_auth: true
+    )
+    @client.client_secret = "client-key-second"
+    @client.fetch_access_token!(
+      connection:     connection,
+      use_basic_auth: true
+    )
+    expect(received_auth_headers).to eq([first_auth, second_auth])
+    stubs.verify_stubbed_calls
+  end
+
+  it "should preserve pre-existing default Authorization header on a custom connection" do
+    @client.client_id = "client-id-12345"
+    @client.client_secret = "client-key-12345"
+    @client.refresh_token = "54321"
+    expected_auth = "Basic #{Base64.strict_encode64("#{@client.client_id}:#{@client.client_secret}")}"
+    stubs = Faraday::Adapter::Test::Stubs.new do |stub|
+      stub.post("https://oauth2.googleapis.com/token") do |env|
+        expect(env.request_headers["Authorization"]).to eq(expected_auth)
+        build_json_response(
+          "access_token"  => "12345",
+          "refresh_token" => "54321",
+          "expires_in"    => "3600"
+        )
+      end
+      stub.get("https://example.com/resource") do |env|
+        expect(env.request_headers["Authorization"]).to eq("Bearer existing")
+        [200, {}, "ok"]
+      end
+    end
+    connection = Faraday.new(headers: { "Authorization" => "Bearer existing" }) do |builder|
+      builder.adapter(:test, stubs)
+    end
+    @client.fetch_access_token!(
+      connection:     connection,
+      use_basic_auth: true
+    )
+    connection.get("https://example.com/resource")
+    stubs.verify_stubbed_calls
+  end
+
+  it "should encode long credentials as a single-line Basic header" do
+    @client.client_id = "client-id-#{'a' * 30}"
+    @client.client_secret = "client-key-#{'b' * 30}"
+    @client.refresh_token = "54321"
+    expected_auth = "Basic #{Base64.strict_encode64("#{@client.client_id}:#{@client.client_secret}")}"
+    stubs = Faraday::Adapter::Test::Stubs.new do |stub|
+      stub.post("/token") do |env|
+        auth_header = env.request_headers["Authorization"]
+        expect(auth_header).not_to include("\n")
+        expect(auth_header).to eq(expected_auth)
+        build_json_response(
+          "access_token"  => "12345",
+          "refresh_token" => "54321",
+          "expires_in"    => "3600"
+        )
+      end
+    end
+    connection = Faraday.new(url: "https://oauth2.googleapis.com") do |builder|
+      builder.adapter(:test, stubs)
+    end
+    @client.fetch_access_token!(
+      connection:     connection,
+      use_basic_auth: true
+    )
+    stubs.verify_stubbed_calls
+  end
+
   it "should detect unintential grant type of none" do
     @client.client_id = "client-12345"
     @client.client_secret = "secret-12345"
