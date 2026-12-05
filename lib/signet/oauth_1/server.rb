@@ -295,7 +295,9 @@ module Signet
       end
 
       ##
-      # Authenticates a token credential request.
+      # Authenticates a token credential request. The request is only valid if
+      # it includes an `oauth_verifier` that is accepted by the {#verifier}
+      # Proc.
       # @overload authenticate_token_credential_request(options)
       #   @param [Hash] request The configuration parameters for the request.
       #   @param [String] method the HTTP method , defaults to `GET`
@@ -359,6 +361,12 @@ module Signet
         )
 
         return nil unless safe_equals? computed_signature, auth_hash["oauth_signature"]
+        # The verifier is checked last, so that the verifier Proc is only ever
+        # called for a correctly signed request, and never with a missing or
+        # empty value.
+        oauth_verifier = auth_hash["oauth_verifier"]
+        return nil if oauth_verifier.nil? || oauth_verifier.empty?
+        return nil unless find_verifier oauth_verifier
         { client_credential:    client_credential,
           temporary_credential: temporary_credential,
           realm:                auth_hash["realm"] }
