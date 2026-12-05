@@ -11,10 +11,11 @@
   "lockFileMaintenance": {
     "enabled": true,
     "automerge": false,
+    "updateNotScheduled": false,
     "schedule": [
-      "* * 4-5 * *"
+      "* 0-11 4 * *"
     ],
-    "rebaseWhen": "conflicted",
+    "rebaseWhen": "behind-base-branch",
     "prConcurrentLimit": 0
   },
   "packageRules": [
@@ -41,6 +42,26 @@
         "ruby-version"
       ],
       "enabled": false
+    },
+    {
+      "description": "Manage Renovate tool constraints (constraints.ruby) manually",
+      "matchManagers": [
+        "renovate-config"
+      ],
+      "matchDepTypes": [
+        "tool-constraint"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "gems 3.x requires Ruby >= 3.4; signet supports Ruby >= 3.2",
+      "matchManagers": [
+        "bundler"
+      ],
+      "matchPackageNames": [
+        "gems"
+      ],
+      "allowedVersions": "< 3.0.0"
     }
   ]
 }
