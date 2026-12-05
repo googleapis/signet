@@ -6,7 +6,7 @@
   "rangeStrategy": "widen",
   "timezone": "UTC",
   "constraints": {
-    "ruby": "~> 3.2.0"
+    "ruby": ">= 3.2.0, < 4.0.11"
   },
   "lockFileMaintenance": {
     "enabled": true,
