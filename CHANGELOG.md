@@ -1,5 +1,11 @@
 # Release History
 
+### 0.22.4 (2026-12-07)
+
+#### Bug Fixes
+
+* set basic authorization header per request ([#299](https://github.com/googleapis/signet/issues/299)) 
+
 ### 0.22.3 (2026-12-07)
 
 #### Bug Fixes
