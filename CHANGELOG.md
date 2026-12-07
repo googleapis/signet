@@ -1,5 +1,12 @@
 # Release History
 
+### 0.22.3 (2026-12-07)
+
+#### Bug Fixes
+
+* check the oauth_verifier in OAuth1 token credential requests ([#298](https://github.com/googleapis/signet/issues/298)) 
+* verify the ID token when keys are given in the jwks or x5c options ([#300](https://github.com/googleapis/signet/issues/300)) 
+
 ### 0.22.2 (2026-10-23)
 
 #### Documentation
