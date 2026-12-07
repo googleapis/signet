@@ -770,9 +770,12 @@ module Signet
       # instead of returning unverified claims.
       #
       # If no key source is given, the ID token is decoded WITHOUT verifying
-      # its signature or expiration. Use that form only for an ID token that
-      # this client received directly from the token endpoint over TLS. Never
-      # trust the unverified claims of an ID token from any other source.
+      # its signature or any of its claims (other than `aud`, below). Use that
+      # form only for an ID token that this client received directly from the
+      # token endpoint over TLS; note that TLS only authenticates the response
+      # in transit (like signature verification) and does not validate claims
+      # such as expiration. Never trust the unverified claims of an ID token
+      # from any other source.
       #
       # In all cases, the `aud` claim must include the client ID.
       #
