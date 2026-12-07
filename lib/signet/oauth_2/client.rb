@@ -29,6 +29,22 @@ module Signet
       OOB_MODES = ["urn:ietf:wg:oauth:2.0:oob:auto", "urn:ietf:wg:oauth:2.0:oob", "oob"].freeze
 
       ##
+      # The `JWT.decode` options that select the allowed signature algorithms.
+      # The jwt gem reads both the String and the Symbol forms.
+      # @private
+      JWT_ALGORITHM_OPTIONS = ["algorithm", :algorithm, "algorithms", :algorithms].freeze
+
+      ##
+      # The `JWT.decode` options that supply verification keys. The jwt gem
+      # reads only the Symbol forms. The String forms are listed so that a
+      # caller who passes them gets a verification error from the jwt gem
+      # instead of unverified claims.
+      # @private
+      JWT_KEY_OPTIONS = [:jwks, "jwks", :x5c, "x5c"].freeze
+
+      private_constant :JWT_ALGORITHM_OPTIONS, :JWT_KEY_OPTIONS
+
+      ##
       # Creates an OAuth 2.0 client.
       #
       # @param [Hash] options
@@ -746,14 +762,46 @@ module Signet
       ##
       # Returns the decoded ID token associated with this client.
       #
+      # The signature, the expiration, and the other claims that the jwt gem
+      # checks are verified whenever a verification key source is given: the
+      # `public_key` argument, a keyfinder block, or the `:jwks` or `:x5c`
+      # option. If a key source is given but it provides no usable key (for
+      # example `jwks: nil` after a failed key download), an error is raised
+      # instead of returning unverified claims.
+      #
+      # If no key source is given, the ID token is decoded WITHOUT verifying
+      # its signature or any of its claims (other than `aud`, below). Use that
+      # form only for an ID token that this client received directly from the
+      # token endpoint over TLS; note that TLS only authenticates the response
+      # in transit (like signature verification) and does not validate claims
+      # such as expiration. Never trust the unverified claims of an ID token
+      # from any other source.
+      #
+      # In all cases, the `aud` claim must include the client ID.
+      #
       # @param [OpenSSL::PKey::RSA, Object] public_key
       #   The public key to use to verify the ID token. Skips verification if
-      #   omitted.
+      #   omitted, unless a keyfinder block or the `:jwks` or `:x5c` option is
+      #   given.
+      # @param [Hash] options
+      #   The options to pass to `JWT.decode`, for example `:jwks`, `:x5c`,
+      #   `:algorithm`, `:algorithms`, or `:verify_expiration`. This Hash is
+      #   not modified. If it sets no algorithm, the allowed algorithm
+      #   defaults to {#signing_algorithm}.
+      # @yield [header, payload]
+      #   An optional keyfinder block that returns the verification key. It is
+      #   passed to `JWT.decode`.
       #
-      # @return [String] The decoded ID token.
+      # @return [Hash] The decoded ID token payload.
+      #
+      # @raise [JWT::DecodeError]
+      #   If verification is requested and the ID token does not pass it.
+      # @raise [Signet::UnsafeOperationError]
+      #   If the audience is missing or does not include the client ID.
       def decoded_id_token(public_key = nil, options = {}, &)
-        options[:algorithm] ||= signing_algorithm
-        verify = !public_key.nil? || block_given?
+        options = options.dup
+        options[:algorithm] = signing_algorithm unless JWT_ALGORITHM_OPTIONS.any? { |key| options[key] }
+        verify = !public_key.nil? || block_given? || JWT_KEY_OPTIONS.any? { |key| options.key? key }
         payload, _header = JWT.decode(id_token, public_key, verify, options, &)
         raise Signet::UnsafeOperationError, "No ID token audience declared." unless payload.key? "aud"
         unless Array(payload["aud"]).include?(client_id)

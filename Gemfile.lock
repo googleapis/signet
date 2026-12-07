@@ -4,7 +4,7 @@ PATH
     signet (0.22.2)
       addressable (~> 2.8)
       faraday (>= 0.17.5, < 3.a)
-      jwt (>= 1.5, < 4.0)
+      jwt (>= 2.2.2, < 4.0)
 
 GEM
   remote: https://rubygems.org/
