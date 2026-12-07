@@ -1,6 +1,67 @@
 {
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
-    "config:base"
+    "config:recommended"
   ],
-  "rangeStrategy": "widen"
+  "rangeStrategy": "widen",
+  "timezone": "UTC",
+  "constraints": {
+    "ruby": "~> 3.2.0"
+  },
+  "lockFileMaintenance": {
+    "enabled": true,
+    "automerge": false,
+    "updateNotScheduled": false,
+    "schedule": [
+      "* 0-11 4 * *"
+    ],
+    "rebaseWhen": "behind-base-branch",
+    "prConcurrentLimit": 0
+  },
+  "packageRules": [
+    {
+      "description": "Group GitHub Actions updates monthly to reduce fork-PR approval toil",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchDepTypes": [
+        "action",
+        "workflow"
+      ],
+      "groupName": "github-actions",
+      "schedule": [
+        "* * 4-5 * *"
+      ]
+    },
+    {
+      "description": "Manage workflow Ruby versions manually rather than via Renovate",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchDatasources": [
+        "ruby-version"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Manage Renovate tool constraints (constraints.ruby) manually",
+      "matchManagers": [
+        "renovate-config"
+      ],
+      "matchDepTypes": [
+        "tool-constraint"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "gems 3.x requires Ruby >= 3.4; signet supports Ruby >= 3.2",
+      "matchManagers": [
+        "bundler"
+      ],
+      "matchPackageNames": [
+        "gems"
+      ],
+      "allowedVersions": "< 3.0.0"
+    }
+  ]
 }
