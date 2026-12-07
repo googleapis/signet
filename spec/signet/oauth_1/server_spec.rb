@@ -50,9 +50,9 @@ def make_temporary_credential_request client, callback = nil, uri = nil, realm =
   client.generate_temporary_credential_request realm: realm
 end
 
-def make_token_credential_request client, verifier = nil, realm = nil, uri = nil
+def make_token_credential_request client, verifier, realm = nil, uri = nil
   client.token_credential_uri = uri || "http://photos.example.net/token"
-  client.generate_token_credential_request(verifier: verifier || "12345",
+  client.generate_token_credential_request(verifier: verifier,
                                            realm:    realm)
 end
 
@@ -451,7 +451,7 @@ describe Signet::OAuth1::Server, "configured" do
     end
 
     it "should reject an malformed request" do
-      bad_request = make_token_credential_request @client
+      bad_request = make_token_credential_request @client, @verifier
       bad_request.headers["Authorization"].gsub!(/(OAuth)(.+)/, (Regexp.last_match 1).to_s)
 
       expect(lambda do
@@ -467,16 +467,16 @@ describe Signet::OAuth1::Server, "configured" do
       ).and_return(true)
       @server.nonce_timestamp = nonce_callback
       @server.authenticate_token_credential_request(
-        request: make_token_credential_request(@client)
+        request: make_token_credential_request(@client, @verifier)
       )
     end
     it "should return an informational hash for a valid request" do
       expect(@server.authenticate_token_credential_request(
-               request: make_token_credential_request(@client)
+               request: make_token_credential_request(@client, @verifier)
              )).to eq @return_hash
     end
     it "should return nil for an unauthenticated request" do
-      bad_request = make_token_credential_request @client
+      bad_request = make_token_credential_request @client, @verifier
       bad_request.headers["Authorization"].gsub!(/oauth_signature=\".+\"/,
                                                  "oauth_signature=\"foobar\"")
       expect(@server.authenticate_token_credential_request(
@@ -493,7 +493,7 @@ describe Signet::OAuth1::Server, "configured" do
 
       @server.client_credential = key_callback
       @server.authenticate_token_credential_request(
-        request: make_token_credential_request(@client)
+        request: make_token_credential_request(@client, @verifier)
       )
     end
 
@@ -507,11 +507,27 @@ describe Signet::OAuth1::Server, "configured" do
 
       @server.temporary_credential = temp_callback
       @server.authenticate_token_credential_request(
-        request: make_token_credential_request(@client)
+        request: make_token_credential_request(@client, @verifier)
       )
     end
+    it "should call a user-supplied Proc to validate the verifier" do
+      verifier_callback = double "verifier"
+      expect(verifier_callback).to receive(:call).once.with(
+        @verifier
+      ).and_return(true)
+
+      @server.verifier = verifier_callback
+      expect(@server.authenticate_token_credential_request(
+               request: make_token_credential_request(@client, @verifier)
+             )).to eq @return_hash
+    end
+    it "should return nil for a request with the wrong verifier" do
+      expect(@server.authenticate_token_credential_request(
+               request: make_token_credential_request(@client, "12345")
+             )).to eq nil
+    end
     it "should return nil from #request_realm if no realm is provided" do
-      req = make_token_credential_request @client
+      req = make_token_credential_request @client, @verifier
       expect(@server.request_realm(
                request: req
              )).to eq nil
@@ -523,16 +539,46 @@ describe Signet::OAuth1::Server, "configured" do
         @return_hash[:realm] = @realm
       end
       it "should return the realm from #request_realm" do
-        req = make_token_credential_request @client, nil, @realm
+        req = make_token_credential_request @client, @verifier, @realm
         expect(@server.request_realm(
                  request: req
                )).to eq @realm
       end
       it "should an informational hash with a valid request" do
-        req = make_token_credential_request @client, nil, @realm
+        req = make_token_credential_request @client, @verifier, @realm
         expect(@server.authenticate_token_credential_request(
                  request: req
                )).to eq @return_hash
+      end
+    end
+
+    describe "without calling the verifier Proc" do
+      before do
+        verifier_callback = double "verifier"
+        expect(verifier_callback).not_to receive(:call)
+        @server.verifier = verifier_callback
+      end
+      it "should return nil for a request without a verifier" do
+        # A resource request signed with the temporary credential is a
+        # correctly signed token credential request without an oauth_verifier.
+        @client.token_credential = @client.temporary_credential
+        req = make_resource_request(
+          @client, method: "POST", uri: @client.token_credential_uri
+        )
+        expect(@server.authenticate_token_credential_request(
+                 request: req
+               )).to eq nil
+      end
+      it "should return nil for a request with an empty verifier" do
+        expect(@server.authenticate_token_credential_request(
+                 request: make_token_credential_request(@client, "")
+               )).to eq nil
+      end
+      it "should return nil for a request signed with the wrong secret" do
+        @client.temporary_credential_secret = "wrong secret"
+        expect(@server.authenticate_token_credential_request(
+                 request: make_token_credential_request(@client, @verifier)
+               )).to eq nil
       end
     end
   end
