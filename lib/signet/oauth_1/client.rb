@@ -31,7 +31,13 @@ module Signet
       # @private
       FORM_URLENCODED_MEDIA_TYPE = "application/x-www-form-urlencoded".freeze
 
-      private_constant :FORM_URLENCODED_MEDIA_TYPE
+      ##
+      # HTTP methods whose URL-encoded form bodies are signed and included in
+      # the Authorization header parameters.
+      # @private
+      FORM_BODY_METHODS = ["post", "put"].freeze
+
+      private_constant :FORM_URLENCODED_MEDIA_TYPE, :FORM_BODY_METHODS
 
       ##
       # Creates an OAuth 1.0 client.
@@ -932,7 +938,7 @@ module Signet
 
         env = request.to_env options[:connection]
 
-        if request.http_method.to_s.casecmp?("post") &&
+        if FORM_BODY_METHODS.include?(request.http_method.to_s.downcase) &&
            form_urlencoded_request?(request.headers)
           # Serializes the body in case a hash/array was passed. Noop if already string like.
           # Faraday::Request::UrlEncoded matches Content-Type strictly, so pass a

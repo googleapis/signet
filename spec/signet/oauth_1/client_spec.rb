@@ -807,41 +807,55 @@ describe Signet::OAuth1::Client, "configured" do
       end
     end
 
+    def sign_faraday_form_request method:, content_type:
+      no_network_connection = Faraday.new { |f| f.adapter :test }
+      original_request = no_network_connection.build_request method do |req|
+        req.url "https://photos.example.net/photos"
+        req.headers = Faraday::Utils::Headers.new([
+          ["Host", "photos.example.net"],
+          ["Content-Type", content_type]
+        ])
+        req.body = {
+          "size" => "original",
+          "file" => "vacation.jpg"
+        }
+      end
+
+      @client.generate_authenticated_request(
+        request:    original_request,
+        connection: no_network_connection
+      )
+    end
+
+    def expect_signed_form_request signed_request, method:, content_type:
+      expect(signed_request.http_method).to eq method
+      expect(signed_request.body).to be_a(String)
+      expect(signed_request.body).to include("file=vacation.jpg")
+      expect(signed_request.body).to include("size=original")
+      expect(signed_request["Content-Type"]).to eq content_type
+
+      parameters = ::Signet::OAuth1.parse_authorization_header(
+        signed_request.headers["Authorization"]
+      ).to_h
+      expect(parameters["file"]).to eq "vacation.jpg"
+      expect(parameters["size"]).to eq "original"
+    end
+
     {
       "mixed-case media type"            => "Application/X-WWW-Form-Urlencoded",
       "space before semicolon parameter" => "application/x-www-form-urlencoded ; charset=utf-8",
       "leading and trailing spaces"      => "  application/x-www-form-urlencoded  "
     }.each do |label, content_type|
       it "serializes and signs a Hash POST body with #{label}" do
-        no_network_connection = Faraday.new { |f| f.adapter :test }
-        original_request = no_network_connection.build_request :post do |req|
-          req.url "https://photos.example.net/photos"
-          req.headers = Faraday::Utils::Headers.new([
-            ["Host", "photos.example.net"],
-            ["Content-Type", content_type]
-          ])
-          req.body = {
-            "size" => "original",
-            "file" => "vacation.jpg"
-          }
-        end
-
-        signed_request = @client.generate_authenticated_request(
-          request:    original_request,
-          connection: no_network_connection
-        )
-
-        expect(signed_request.body).to be_a(String)
-        expect(signed_request.body).to include("file=vacation.jpg")
-        expect(signed_request.body).to include("size=original")
-        expect(signed_request["Content-Type"]).to eq content_type
-
-        parameters = ::Signet::OAuth1.parse_authorization_header(
-          signed_request.headers["Authorization"]
-        ).to_h
-        expect(parameters["file"]).to eq "vacation.jpg"
-        expect(parameters["size"]).to eq "original"
+        signed_request = sign_faraday_form_request method: :post, content_type: content_type
+        expect_signed_form_request signed_request, method: :post, content_type: content_type
       end
+    end
+
+    it "serializes and signs a form-encoded PUT request" do
+      content_type = "Application/X-WWW-Form-Urlencoded ; charset=utf-8"
+      signed_request = sign_faraday_form_request method: :put, content_type: content_type
+      expect_signed_form_request signed_request, method: :put, content_type: content_type
     end
   end
 end

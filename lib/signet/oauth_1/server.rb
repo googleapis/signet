@@ -28,7 +28,13 @@ module Signet
       # @private
       FORM_URLENCODED_MEDIA_TYPE = "application/x-www-form-urlencoded".freeze
 
-      private_constant :FORM_URLENCODED_MEDIA_TYPE
+      ##
+      # HTTP methods whose URL-encoded form bodies are checked against the
+      # signed Authorization header parameters.
+      # @private
+      FORM_BODY_METHODS = ["POST", "PUT"].freeze
+
+      private_constant :FORM_URLENCODED_MEDIA_TYPE, :FORM_BODY_METHODS
 
       # @return [Proc] lookup the value from this Proc.
       attr_accessor :nonce_timestamp, :client_credential, :token_credential,
@@ -459,7 +465,7 @@ module Signet
         return nil unless validate_nonce_timestamp(auth_hash["oauth_nonce"],
                                                    auth_hash["oauth_timestamp"])
 
-        if method == "POST" && form_urlencoded_request?(headers)
+        if FORM_BODY_METHODS.include?(method) && form_urlencoded_request?(headers)
           request_components[:body] = body
           post_parameters = Addressable::URI.form_unencode body
           post_parameters.each { |param| param[1] = "" if param[1].nil? }
