@@ -23,6 +23,19 @@ require "signet/oauth_1/credential"
 module Signet
   module OAuth1
     class Server
+      ##
+      # Media type for URL-encoded form bodies checked under RFC 5849 3.4.1.3.1.
+      # @private
+      FORM_URLENCODED_MEDIA_TYPE = "application/x-www-form-urlencoded".freeze
+
+      ##
+      # HTTP methods whose URL-encoded form bodies are checked against the
+      # signed Authorization header parameters.
+      # @private
+      FORM_BODY_METHODS = ["POST", "PUT"].freeze
+
+      private_constant :FORM_URLENCODED_MEDIA_TYPE, :FORM_BODY_METHODS
+
       # @return [Proc] lookup the value from this Proc.
       attr_accessor :nonce_timestamp, :client_credential, :token_credential,
                     :temporary_credential, :verifier
@@ -435,11 +448,6 @@ module Signet
         end
         raise TypeError, "Expected String, got #{body.class}." unless body.is_a? String
 
-        media_type = nil
-        headers.each do |(header, value)|
-          media_type = value.gsub(/^([^;]+)(;.*?)?$/, '\1') if header.casecmp("Content-Type").zero?
-        end
-
         auth_hash = verify_auth_header_components headers
 
         auth_token = auth_hash["oauth_token"]
@@ -457,8 +465,7 @@ module Signet
         return nil unless validate_nonce_timestamp(auth_hash["oauth_nonce"],
                                                    auth_hash["oauth_timestamp"])
 
-        if method == ("POST" || "PUT") &&
-           media_type == "application/x-www-form-urlencoded"
+        if FORM_BODY_METHODS.include?(method) && form_urlencoded_request?(headers)
           request_components[:body] = body
           post_parameters = Addressable::URI.form_unencode body
           post_parameters.each { |param| param[1] = "" if param[1].nil? }
@@ -485,6 +492,32 @@ module Signet
         { client_credential: client_credential,
           token_credential:  token_credential,
           realm:             auth_hash["realm"] }
+      end
+
+      private
+
+      ##
+      # Determines whether any Content-Type header carries the
+      # application/x-www-form-urlencoded media type, ignoring letter case,
+      # surrounding whitespace, and media-type parameters.
+      # @private
+      def form_urlencoded_request? headers
+        return false unless headers
+        headers.any? do |(header, value)|
+          header.to_s.casecmp?("Content-Type") && form_urlencoded_content_type?(value)
+        end
+      end
+
+      ##
+      # Checks whether a Content-Type header value (or comma-separated / array
+      # of values) contains the application/x-www-form-urlencoded media type.
+      # @private
+      def form_urlencoded_content_type? value
+        Array(value).any? do |header_value|
+          header_value.to_s.split(",").any? do |entry|
+            entry.split(";", 2).first&.strip&.casecmp? FORM_URLENCODED_MEDIA_TYPE
+          end
+        end
       end
     end
   end

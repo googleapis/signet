@@ -12,6 +12,7 @@
 #    See the License for the specific language governing permissions and
 #    limitations under the License.
 require "spec_helper"
+require "net/http"
 require "signet/oauth_1/server"
 require "signet/oauth_1/client"
 require "addressable/uri"
@@ -658,6 +659,239 @@ describe Signet::OAuth1::Server, "configured" do
       end).to raise_error(Signet::MalformedAuthorizationError,
                           "Request is of type application/x-www-form-urlencoded but " \
                           "Authentication header did not include form values")
+    end
+
+    describe "with non-canonical or duplicate form Content-Type headers" do
+      let(:no_network_connection) { Faraday.new { |f| f.adapter :test } }
+      let(:form_uri) { "http://photos.example.net/photos" }
+      let(:form_body) { "c2&a3=2+q" }
+      let(:changed_body) { "c2&a3=other" }
+      let(:missing_form_values_message) do
+        "Request is of type application/x-www-form-urlencoded but " \
+          "Authentication header did not include form values"
+      end
+
+      def sign_form_request method: "POST", headers: {}, body: form_body
+        @client.generate_authenticated_request(
+          method:     method,
+          uri:        form_uri,
+          headers:    headers,
+          body:       body,
+          connection: no_network_connection
+        )
+      end
+
+      def sign_post_request headers:, body: form_body
+        sign_form_request method: "POST", headers: headers, body: body
+      end
+
+      {
+        "mixed-case media type"                          => "Application/X-WWW-Form-Urlencoded",
+        "space before semicolon parameter"               => "application/x-www-form-urlencoded ; charset=utf-8",
+        "leading and trailing spaces"                    => "  application/x-www-form-urlencoded  ",
+        "comma-joined duplicate values with form first"  => "application/x-www-form-urlencoded, text/plain",
+        "comma-joined duplicate values with form second" => "text/plain, Application/X-WWW-Form-Urlencoded ; charset=utf-8"
+      }.each do |label, content_type|
+        context "with #{label}" do
+          it "accepts an unchanged POST form body round trip" do
+            req = sign_post_request headers: { "Content-Type" => content_type }
+            expect(@server.authenticate_resource_request(request: req)).to eq @return_hash
+          end
+
+          it "rejects a changed POST form body" do
+            expect(Net::HTTP).not_to receive(:start)
+            req = sign_post_request headers: { "Content-Type" => content_type }
+            req.body = changed_body
+            expect do
+              @server.authenticate_resource_request request: req
+            end.to raise_error(Signet::MalformedAuthorizationError, missing_form_values_message)
+          end
+        end
+      end
+
+      context "with duplicate Content-Type header entries" do
+        it "accepts an unchanged POST form body when a non-form header follows" do
+          req = sign_post_request headers: { "Content-Type" => "application/x-www-form-urlencoded" }
+          headers = [
+            ["Authorization", req["Authorization"]],
+            ["Content-Type", "application/x-www-form-urlencoded"],
+            ["Content-Type", "text/plain"]
+          ]
+          expect(@server.authenticate_resource_request(
+                   method:  "POST",
+                   uri:     form_uri,
+                   headers: headers,
+                   body:    form_body
+                 )).to eq @return_hash
+        end
+
+        it "rejects a changed POST form body when a non-form header follows" do
+          expect(Net::HTTP).not_to receive(:start)
+          req = sign_post_request headers: { "Content-Type" => "application/x-www-form-urlencoded" }
+          headers = [
+            ["Authorization", req["Authorization"]],
+            ["Content-Type", "application/x-www-form-urlencoded"],
+            ["Content-Type", "text/plain"]
+          ]
+          expect do
+            @server.authenticate_resource_request(
+              method:  "POST",
+              uri:     form_uri,
+              headers: headers,
+              body:    changed_body
+            )
+          end.to raise_error(Signet::MalformedAuthorizationError, missing_form_values_message)
+        end
+
+        it "rejects a POST signed without form values when duplicate headers include a form type" do
+          expect(Net::HTTP).not_to receive(:start)
+          req = sign_post_request headers: { "Content-Type" => "text/plain" }
+          headers = [
+            ["Authorization", req["Authorization"]],
+            ["Content-Type", "application/x-www-form-urlencoded"],
+            ["Content-Type", "text/plain"]
+          ]
+          expect do
+            @server.authenticate_resource_request(
+              method:  "POST",
+              uri:     form_uri,
+              headers: headers,
+              body:    form_body
+            )
+          end.to raise_error(Signet::MalformedAuthorizationError, missing_form_values_message)
+        end
+
+        it "rejects a changed POST form body when a non-canonical form header follows a non-form header" do
+          expect(Net::HTTP).not_to receive(:start)
+          req = sign_post_request headers: { "Content-Type" => "application/x-www-form-urlencoded" }
+          headers = [
+            ["Authorization", req["Authorization"]],
+            ["Content-Type", "text/plain"],
+            ["Content-Type", "Application/X-WWW-Form-Urlencoded ; charset=utf-8"]
+          ]
+          expect do
+            @server.authenticate_resource_request(
+              method:  "POST",
+              uri:     form_uri,
+              headers: headers,
+              body:    changed_body
+            )
+          end.to raise_error(Signet::MalformedAuthorizationError, missing_form_values_message)
+        end
+
+        it "rejects a changed POST form body when a Hash has differently-cased Content-Type keys" do
+          expect(Net::HTTP).not_to receive(:start)
+          req = sign_post_request headers: { "Content-Type" => "application/x-www-form-urlencoded" }
+          headers = {
+            "Authorization" => req["Authorization"],
+            "Content-Type"  => "application/x-www-form-urlencoded",
+            "content-type"  => "text/plain"
+          }
+          expect do
+            @server.authenticate_resource_request(
+              method:  "POST",
+              uri:     form_uri,
+              headers: headers,
+              body:    changed_body
+            )
+          end.to raise_error(Signet::MalformedAuthorizationError, missing_form_values_message)
+        end
+      end
+
+      context "with a Faraday Hash body and non-canonical Content-Type" do
+        def sign_hash_post_request content_type
+          original_request = no_network_connection.build_request :post do |req|
+            req.url form_uri
+            req.headers["Content-Type"] = content_type
+            req.body = { "size" => "original", "file" => "vacation.jpg" }
+          end
+          @client.generate_authenticated_request(
+            request:    original_request,
+            connection: no_network_connection
+          )
+        end
+
+        it "accepts an unchanged serialized Hash body round trip" do
+          req = sign_hash_post_request "Application/X-WWW-Form-Urlencoded ; charset=utf-8"
+          expect(@server.authenticate_resource_request(request: req)).to eq @return_hash
+        end
+
+        it "rejects a changed body after signing a Hash body" do
+          expect(Net::HTTP).not_to receive(:start)
+          req = sign_hash_post_request "Application/X-WWW-Form-Urlencoded ; charset=utf-8"
+          req.body = "size=thumbnail&file=vacation.jpg"
+          expect do
+            @server.authenticate_resource_request request: req
+          end.to raise_error(Signet::MalformedAuthorizationError, missing_form_values_message)
+        end
+      end
+
+      it "rejects a POST with a non-canonical form Content-Type when the header omits form values" do
+        expect(Net::HTTP).not_to receive(:start)
+        req = sign_post_request headers: {}
+        req.headers["Content-Type"] = "Application/X-WWW-Form-Urlencoded"
+        expect do
+          @server.authenticate_resource_request request: req
+        end.to raise_error(Signet::MalformedAuthorizationError, missing_form_values_message)
+      end
+
+      it "accepts a POST with a non-form Content-Type without requiring body parameters in Authorization" do
+        req = sign_post_request headers: { "Content-Type" => "application/json" }, body: '{"size":"original"}'
+        expect(@server.authenticate_resource_request(request: req)).to eq @return_hash
+      end
+
+      context "with PUT form requests" do
+        it "accepts an unchanged PUT form body round trip" do
+          req = sign_form_request(
+            method:  "PUT",
+            headers: { "Content-Type" => "application/x-www-form-urlencoded" }
+          )
+          expect(@server.authenticate_resource_request(request: req)).to eq @return_hash
+        end
+
+        it "accepts an unchanged PUT form body round trip with a non-canonical Content-Type" do
+          req = sign_form_request(
+            method:  "PUT",
+            headers: { "Content-Type" => "Application/X-WWW-Form-Urlencoded ; charset=utf-8" }
+          )
+          expect(@server.authenticate_resource_request(request: req)).to eq @return_hash
+        end
+
+        it "rejects a PUT form request with a swapped body" do
+          expect(Net::HTTP).not_to receive(:start)
+          req = sign_form_request(
+            method:  "PUT",
+            headers: { "Content-Type" => "application/x-www-form-urlencoded" }
+          )
+          req.body = changed_body
+          expect do
+            @server.authenticate_resource_request request: req
+          end.to raise_error(Signet::MalformedAuthorizationError, missing_form_values_message)
+        end
+
+        it "rejects a PUT form request with a non-canonical Content-Type and swapped body" do
+          expect(Net::HTTP).not_to receive(:start)
+          req = sign_form_request(
+            method:  "PUT",
+            headers: { "Content-Type" => "Application/X-WWW-Form-Urlencoded ; charset=utf-8" }
+          )
+          req.body = changed_body
+          expect do
+            @server.authenticate_resource_request request: req
+          end.to raise_error(Signet::MalformedAuthorizationError, missing_form_values_message)
+        end
+
+        it "rejects a PUT form request whose Authorization header carries no form values" do
+          expect(Net::HTTP).not_to receive(:start)
+          # Signing without a form Content-Type produces the header shape sent by
+          # signet 0.22.4 and older clients for PUT requests.
+          req = sign_form_request method: "PUT", headers: {}
+          req.headers["Content-Type"] = "application/x-www-form-urlencoded"
+          expect do
+            @server.authenticate_resource_request request: req
+          end.to raise_error(Signet::MalformedAuthorizationError, missing_form_values_message)
+        end
+      end
     end
 
     it "should call a user-supplied Proc to validate a nonce/timestamp pair" do
