@@ -1,5 +1,11 @@
 # Release History
 
+### 0.22.6 (2026-12-16)
+
+#### Bug Fixes
+
+* restrict OAuth1::Server to allowed signature methods ([#311](https://github.com/googleapis/signet/issues/311)) 
+
 ### 0.22.5 (2026-12-16)
 
 #### Bug Fixes
