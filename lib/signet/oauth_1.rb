@@ -8,6 +8,14 @@ module Signet # :nodoc:
     OUT_OF_BAND = "oob".freeze
 
     ##
+    # Media type of the URL-encoded form bodies that RFC 5849 3.4.1.3.1
+    # includes in the signature.
+    # @private
+    FORM_URLENCODED_MEDIA_TYPE = "application/x-www-form-urlencoded".freeze
+
+    private_constant :FORM_URLENCODED_MEDIA_TYPE
+
+    ##
     # Converts a value to a percent-encoded <code>String</code> according to
     # the rules given in RFC 5849.  All non-unreserved characters are
     # percent-encoded.
@@ -252,6 +260,42 @@ module Signet # :nodoc:
         Addressable::URI.form_unencode(body)
       )
     end
+
+    ##
+    # Determines whether any Content-Type header carries the
+    # application/x-www-form-urlencoded media type, ignoring letter case,
+    # surrounding whitespace, and media-type parameters.
+    #
+    # Signet::OAuth1::Client and Signet::OAuth1::Server both call this, so
+    # they agree on which request bodies are part of the signature.
+    #
+    # @param [Enumerable, nil] headers The request headers as name/value pairs.
+    #
+    # @return [Boolean] Whether the request has a URL-encoded form body.
+    # @private
+    def self.form_urlencoded_request? headers
+      return false unless headers
+      headers.any? do |(header, value)|
+        header.to_s.casecmp?("Content-Type") && form_urlencoded_content_type?(value)
+      end
+    end
+
+    ##
+    # Checks whether a Content-Type header value (or comma-separated / array
+    # of values) contains the application/x-www-form-urlencoded media type.
+    #
+    # @param [String, Array<String>, nil] value The Content-Type header value.
+    #
+    # @return [Boolean] Whether any value is the URL-encoded form media type.
+    # @private
+    def self.form_urlencoded_content_type? value
+      Array(value).any? do |header_value|
+        header_value.to_s.split(",").any? do |entry|
+          entry.split(";", 2).first&.strip&.casecmp? FORM_URLENCODED_MEDIA_TYPE
+        end
+      end
+    end
+    private_class_method :form_urlencoded_content_type?
 
     ##
     # Generates an OAuth signature using the signature method indicated in the
