@@ -27,17 +27,12 @@ module Signet
   module OAuth1
     class Client
       ##
-      # Media type for URL-encoded form bodies signed under RFC 5849 3.4.1.3.1.
-      # @private
-      FORM_URLENCODED_MEDIA_TYPE = "application/x-www-form-urlencoded".freeze
-
-      ##
       # HTTP methods whose URL-encoded form bodies are signed and included in
       # the Authorization header parameters.
       # @private
       FORM_BODY_METHODS = ["post", "put"].freeze
 
-      private_constant :FORM_URLENCODED_MEDIA_TYPE, :FORM_BODY_METHODS
+      private_constant :FORM_BODY_METHODS
 
       ##
       # Creates an OAuth 1.0 client.
@@ -939,7 +934,7 @@ module Signet
         env = request.to_env options[:connection]
 
         if FORM_BODY_METHODS.include?(request.http_method.to_s.downcase) &&
-           form_urlencoded_request?(request.headers)
+           ::Signet::OAuth1.form_urlencoded_request?(request.headers)
           # Serializes the body in case a hash/array was passed. Noop if already string like.
           # Faraday::Request::UrlEncoded matches Content-Type strictly, so pass a
           # shallow env copy with a canonical Content-Type header without mutating
@@ -1029,32 +1024,6 @@ module Signet
         raise ::Signet::AuthorizationError.new(
           message, request: request, response: response
         )
-      end
-
-      private
-
-      ##
-      # Determines whether any Content-Type header carries the
-      # application/x-www-form-urlencoded media type, ignoring letter case,
-      # surrounding whitespace, and media-type parameters.
-      # @private
-      def form_urlencoded_request? headers
-        return false unless headers
-        headers.any? do |(header, value)|
-          header.to_s.casecmp?("Content-Type") && form_urlencoded_content_type?(value)
-        end
-      end
-
-      ##
-      # Checks whether a Content-Type header value (or comma-separated / array
-      # of values) contains the application/x-www-form-urlencoded media type.
-      # @private
-      def form_urlencoded_content_type? value
-        Array(value).any? do |header_value|
-          header_value.to_s.split(",").any? do |entry|
-            entry.split(";", 2).first&.strip&.casecmp? FORM_URLENCODED_MEDIA_TYPE
-          end
-        end
       end
     end
   end
