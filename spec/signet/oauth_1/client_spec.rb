@@ -807,7 +807,7 @@ describe Signet::OAuth1::Client, "configured" do
       end
     end
 
-    def sign_faraday_form_request method:, content_type:
+    def sign_faraday_form_request method:, content_type:, body: { "size" => "original", "file" => "vacation.jpg" }
       no_network_connection = Faraday.new { |f| f.adapter :test }
       original_request = no_network_connection.build_request method do |req|
         req.url "https://photos.example.net/photos"
@@ -815,10 +815,7 @@ describe Signet::OAuth1::Client, "configured" do
           ["Host", "photos.example.net"],
           ["Content-Type", content_type]
         ])
-        req.body = {
-          "size" => "original",
-          "file" => "vacation.jpg"
-        }
+        req.body = body
       end
 
       @client.generate_authenticated_request(
@@ -856,6 +853,24 @@ describe Signet::OAuth1::Client, "configured" do
       content_type = "Application/X-WWW-Form-Urlencoded ; charset=utf-8"
       signed_request = sign_faraday_form_request method: :put, content_type: content_type
       expect_signed_form_request signed_request, method: :put, content_type: content_type
+    end
+
+    it "serializes and signs a Hash body when the Faraday request method is the String \"POST\"" do
+      content_type = "application/x-www-form-urlencoded"
+      signed_request = sign_faraday_form_request method: "POST", content_type: content_type
+      expect_signed_form_request signed_request, method: "POST", content_type: content_type
+    end
+
+    it "signs a form-encoded POST request that has no body" do
+      signed_request = sign_faraday_form_request(
+        method: :post, content_type: "application/x-www-form-urlencoded", body: nil
+      )
+
+      expect(signed_request.body).to be_nil
+      parameters = ::Signet::OAuth1.parse_authorization_header(
+        signed_request.headers["Authorization"]
+      ).to_h
+      expect(parameters["oauth_signature"]).to match(%r{^[a-zA-Z0-9\=/\+]+$})
     end
   end
 end
