@@ -1,5 +1,11 @@
 # Release History
 
+### 0.22.5 (2026-12-16)
+
+#### Bug Fixes
+
+* check OAuth1 form bodies with non-canonical Content-Type and on PUT ([#310](https://github.com/googleapis/signet/issues/310)) 
+
 ### 0.22.4 (2026-12-07)
 
 #### Bug Fixes
