@@ -40,6 +40,22 @@ module Signet
       attr_accessor :nonce_timestamp, :client_credential, :token_credential,
                     :temporary_credential, :verifier
 
+      # @return [Array<String>] frozen list of permitted `oauth_signature_method`
+      #   values. Defaults to `["HMAC-SHA1"]`.
+      attr_reader :allowed_signature_methods
+
+      ##
+      # Default signature methods accepted by {Server} when none are specified.
+      # @private
+      DEFAULT_SIGNATURE_METHODS = ["HMAC-SHA1"].freeze
+
+      ##
+      # Signature methods that {Server} can verify.
+      # @private
+      SUPPORTED_SIGNATURE_METHODS = ["HMAC-SHA1", "RSA-SHA1", "PLAINTEXT"].freeze
+
+      private_constant :DEFAULT_SIGNATURE_METHODS, :SUPPORTED_SIGNATURE_METHODS
+
       ##
       # Creates an OAuth 1.0 server.
       # @overload initialize(options)
@@ -48,6 +64,8 @@ module Signet
       #   @param [Proc] token_credential find a token credential.
       #   @param [Proc] temporary_credential find a temporary credential.
       #   @param [Proc] verifier validate a verifier value.
+      #   @param [Enumerable<String>] allowed_signature_methods permitted
+      #     `oauth_signature_method` values (defaults to `["HMAC-SHA1"]`).
       #
       # @example
       #   server = Signet::OAuth1::Server.new(
@@ -67,6 +85,44 @@ module Signet
          :temporary_credential, :verifier].each do |attr|
           instance_variable_set "@#{attr}", options[attr]
         end
+        self.allowed_signature_methods = options.fetch :allowed_signature_methods,
+                                                       DEFAULT_SIGNATURE_METHODS
+      end
+
+      ##
+      # Sets the permitted `oauth_signature_method` values accepted by this
+      # server. Supported values are `"HMAC-SHA1"`, `"RSA-SHA1"`, and
+      # `"PLAINTEXT"`. `"RSA-SHA1"` cannot be combined with `"HMAC-SHA1"` or
+      # `"PLAINTEXT"` on the same server; use separate {Server} instances when
+      # serving both asymmetric and shared-secret clients. Only enable
+      # `"PLAINTEXT"` over TLS.
+      #
+      # @param [Enumerable<String>] methods one or more supported signature
+      #   method names.
+      # @return [Array<String>] the frozen list of permitted signature methods.
+      # @raise [ArgumentError] if `methods` is not an Enumerable, is empty,
+      #   contains an unsupported or non-String value, or combines `"RSA-SHA1"`
+      #   with `"HMAC-SHA1"` or `"PLAINTEXT"`.
+      def allowed_signature_methods= methods
+        unless methods.is_a?(Enumerable) && !methods.is_a?(Hash)
+          raise ArgumentError,
+                "Expected an Enumerable of signature method names, got #{methods.class}."
+        end
+        normalized = methods.map do |method|
+          unless method.is_a?(String) && SUPPORTED_SIGNATURE_METHODS.include?(method)
+            raise ArgumentError, "Unsupported signature method: #{method.inspect}."
+          end
+          method.dup.freeze
+        end
+        normalized.uniq!
+        if normalized.empty?
+          raise ArgumentError, "allowed_signature_methods must include at least one signature method."
+        end
+        if normalized.include?("RSA-SHA1") && normalized.size > 1
+          raise ArgumentError,
+                "RSA-SHA1 cannot be combined with shared-secret signature methods on the same Server."
+        end
+        @allowed_signature_methods = normalized.freeze
       end
 
       # Constant time string comparison.
@@ -206,7 +262,16 @@ module Signet
       def verify_auth_header_components headers
         auth_header = headers.find { |x| x[0] == "Authorization" }
         raise MalformedAuthorizationError, "Authorization header is missing" if auth_header.nil? || auth_header[1] == ""
-        ::Signet::OAuth1.parse_authorization_header(auth_header[1]).to_h.transform_keys(&:downcase)
+        pairs = ::Signet::OAuth1.parse_authorization_header auth_header[1]
+        auth_hash = {}
+        pairs.each do |key, value|
+          normalized_key = key.downcase
+          if normalized_key == "oauth_signature_method" && auth_hash.key?(normalized_key)
+            raise MalformedAuthorizationError, "Duplicate oauth_signature_method parameter"
+          end
+          auth_hash[normalized_key] = value
+        end
+        auth_hash
       end
 
       ##
@@ -251,6 +316,10 @@ module Signet
       #   @param [StringIO, String] body The HTTP body.
       #   @param [HTTPAdapter] adapter The HTTP adapter(optional).
       # @return [String] The oauth_callback value, or `false` if not valid.
+      # @raise [NotImplementedError] if `oauth_signature_method` is not in
+      #   {#allowed_signature_methods}.
+      # @raise [Signet::MalformedAuthorizationError] if the Authorization header
+      #   is missing or duplicates `oauth_signature_method`.
       def authenticate_temporary_credential_request options = {}
         verifications = {
           client_credential: lambda { |_x|
@@ -280,6 +349,7 @@ module Signet
         headers = request_components[:headers]
 
         auth_hash = verify_auth_header_components headers
+        validate_signature_method! auth_hash["oauth_signature_method"]
         return false unless (client_credential = find_client_credential(
           auth_hash["oauth_consumer_key"]
         ))
@@ -288,15 +358,7 @@ module Signet
                                                      auth_hash["oauth_timestamp"])
         client_credential_secret = client_credential.secret if client_credential
 
-        computed_signature = ::Signet::OAuth1.sign_parameters(
-          method,
-          uri,
-          # Realm isn't used, and will throw the signature off.
-          auth_hash.except("realm").to_a,
-          client_credential_secret,
-          nil
-        )
-        if safe_equals? computed_signature, auth_hash["oauth_signature"]
+        if verify_signature method, uri, auth_hash, client_credential_secret
           if auth_hash.fetch("oauth_callback", "oob").empty?
             "oob"
           else
@@ -320,6 +382,10 @@ module Signet
       #   @param [HTTPAdapter] adapter The HTTP adapter(optional).
       # @return [Hash] A hash of credentials and realm for a valid request,
       #   or `nil` if not valid.
+      # @raise [NotImplementedError] if `oauth_signature_method` is not in
+      #   {#allowed_signature_methods}.
+      # @raise [Signet::MalformedAuthorizationError] if the Authorization header
+      #   is missing or duplicates `oauth_signature_method`.
       def authenticate_token_credential_request options = {}
         verifications = {
           client_credential:    lambda { |_x|
@@ -354,6 +420,7 @@ module Signet
         headers = request_components[:headers]
 
         auth_hash = verify_auth_header_components headers
+        validate_signature_method! auth_hash["oauth_signature_method"]
         return false unless (
           client_credential = find_client_credential auth_hash["oauth_consumer_key"]
         )
@@ -364,16 +431,9 @@ module Signet
           auth_hash["oauth_nonce"], auth_hash["oauth_timestamp"]
         )
 
-        computed_signature = ::Signet::OAuth1.sign_parameters(
-          method,
-          uri,
-          # Realm isn't used, and will throw the signature off.
-          auth_hash.except("realm").to_a,
-          client_credential.secret,
-          temporary_credential.secret
+        return nil unless verify_signature(
+          method, uri, auth_hash, client_credential.secret, temporary_credential.secret
         )
-
-        return nil unless safe_equals? computed_signature, auth_hash["oauth_signature"]
         # The verifier is checked last, so that the verifier Proc is only ever
         # called for a correctly signed request, and never with a missing or
         # empty value.
@@ -398,6 +458,10 @@ module Signet
       #
       # @return [Hash] A hash of the credentials and realm for a valid request,
       #   or `nil` if not valid.
+      # @raise [NotImplementedError] if `oauth_signature_method` is not in
+      #   {#allowed_signature_methods}.
+      # @raise [Signet::MalformedAuthorizationError] if the Authorization header
+      #   is missing, duplicates `oauth_signature_method`, or omits form values.
       def authenticate_resource_request options = {}
         verifications = {
           client_credential: lambda do |_x|
@@ -449,6 +513,7 @@ module Signet
         raise TypeError, "Expected String, got #{body.class}." unless body.is_a? String
 
         auth_hash = verify_auth_header_components headers
+        validate_signature_method! auth_hash["oauth_signature_method"]
 
         auth_token = auth_hash["oauth_token"]
 
@@ -479,22 +544,49 @@ module Signet
 
         client_credential_secret = client_credential.secret if client_credential
 
-        computed_signature = ::Signet::OAuth1.sign_parameters(
-          method,
-          uri,
-          # Realm isn't used, and will throw the signature off.
-          auth_hash.except("realm").to_a,
-          client_credential_secret,
-          token_credential_secret
+        return nil unless verify_signature(
+          method, uri, auth_hash, client_credential_secret, token_credential_secret
         )
-
-        return nil unless safe_equals? computed_signature, auth_hash["oauth_signature"]
         { client_credential: client_credential,
           token_credential:  token_credential,
           realm:             auth_hash["realm"] }
       end
 
       private
+
+      ##
+      # Raises if `signature_method` is not a String listed in
+      # {#allowed_signature_methods}.
+      # @private
+      def validate_signature_method! signature_method
+        return if signature_method.is_a?(String) &&
+                  @allowed_signature_methods.include?(signature_method)
+        raise NotImplementedError, "Unsupported signature method: #{signature_method}"
+      end
+
+      ##
+      # Verifies the OAuth 1.0 request signature for an already-validated
+      # signature method.
+      # @private
+      def verify_signature method, uri, auth_hash, client_credential_secret,
+                           token_credential_secret = nil
+        signature = auth_hash["oauth_signature"]
+        return false unless signature.is_a? String
+        # Realm isn't used, and will throw the signature off.
+        parameters = auth_hash.except("realm").to_a
+        if auth_hash["oauth_signature_method"] == "RSA-SHA1"
+          require "signet/oauth_1/signature_methods/rsa_sha1"
+          base_string = ::Signet::OAuth1.generate_base_string method, uri, parameters
+          ::Signet::OAuth1::RSASHA1.verify_signature(
+            base_string, client_credential_secret, token_credential_secret, signature
+          )
+        else
+          computed_signature = ::Signet::OAuth1.sign_parameters(
+            method, uri, parameters, client_credential_secret, token_credential_secret
+          )
+          safe_equals? computed_signature, signature
+        end
+      end
 
       ##
       # Determines whether any Content-Type header carries the

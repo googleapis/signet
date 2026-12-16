@@ -17,6 +17,8 @@ require "signet/oauth_1/server"
 require "signet/oauth_1/client"
 require "addressable/uri"
 require "stringio"
+require "openssl"
+require "set"
 
 def merge_body chunked_body
   merged_body = StringIO.new
@@ -1114,6 +1116,377 @@ describe Signet::OAuth1::Server, "configured" do
                  request: req, two_legged: true
                )).to eq @return_hash
       end
+    end
+  end
+end
+
+describe Signet::OAuth1::Server, "signature method allowlist" do
+  before :context do
+    @rsa_key = OpenSSL::PKey::RSA.generate 2048
+    @other_rsa_key = OpenSSL::PKey::RSA.generate 2048
+    @ec_public_pem = OpenSSL::PKey::EC.generate("prime256v1").public_to_pem
+    @encrypted_rsa_pem = @rsa_key.to_pem OpenSSL::Cipher.new("AES-256-CBC"), "passphrase"
+  end
+
+  let(:client_key) { "dpf43f3p2l4k3l03" }
+  let(:client_secret) { "kd94hf93k423kf44" }
+  let(:temp_key) { "hh5s93j4hdidpola" }
+  let(:temp_secret) { "hdhd0244k9j7ao03" }
+  let(:token_key) { "nnch734d00sl2jdk" }
+  let(:token_secret) { "pfkkdhi9sl3r4s00" }
+  let(:verifier) { "hfdp7dh39dks9884" }
+  let(:rsa_private_pem) { @rsa_key.to_pem }
+  let(:rsa_public_pem) { @rsa_key.public_key.to_pem }
+  let(:other_rsa_private_pem) { @other_rsa_key.to_pem }
+
+  def build_server secret: client_secret, **options
+    Signet::OAuth1::Server.new(
+      {
+        client_credential:    ->(_k) { Signet::OAuth1::Credential.new client_key, secret },
+        temporary_credential: ->(_k) { Signet::OAuth1::Credential.new temp_key, temp_secret },
+        token_credential:     ->(_k) { Signet::OAuth1::Credential.new token_key, token_secret },
+        nonce_timestamp:      ->(n, t) { !(n.nil? && t.nil?) },
+        verifier:             ->(v) { v == verifier }
+      }.merge(options)
+    )
+  end
+
+  def build_client secret: client_secret, two_legged: false
+    options = {
+      client_credential_key:       client_key,
+      client_credential_secret:    secret,
+      temporary_credential_key:    temp_key,
+      temporary_credential_secret: temp_secret,
+      temporary_credential_uri:    "http://photos.example.net/initiate",
+      token_credential_uri:        "http://photos.example.net/token",
+      two_legged:                  two_legged
+    }
+    unless two_legged
+      options[:token_credential_key] = token_key
+      options[:token_credential_secret] = token_secret
+    end
+    Signet::OAuth1::Client.new options
+  end
+
+  def build_request flow, signature_method:, secret: client_secret
+    client = build_client secret: secret, two_legged: (flow == :two_legged_resource)
+    case flow
+    when :temporary
+      client.generate_temporary_credential_request signature_method: signature_method
+    when :token
+      client.generate_token_credential_request verifier: verifier, signature_method: signature_method
+    when :resource, :two_legged_resource
+      client.generate_authenticated_request(
+        method:           "GET",
+        uri:              "http://photos.example.net/photos",
+        signature_method: signature_method
+      )
+    end
+  end
+
+  def authenticate server, flow, request
+    case flow
+    when :temporary
+      server.authenticate_temporary_credential_request request: request
+    when :token
+      server.authenticate_token_credential_request request: request
+    when :resource
+      server.authenticate_resource_request request: request
+    when :two_legged_resource
+      server.authenticate_resource_request request: request, two_legged: true
+    end
+  end
+
+  def rewrite_auth_params request, &block
+    pairs = Signet::OAuth1.parse_authorization_header request.headers["Authorization"]
+    updated = block.call pairs
+    request.headers["Authorization"] = Signet::OAuth1.generate_authorization_header updated
+    request
+  end
+
+  describe "configuration" do
+    it "defaults to a frozen array containing only HMAC-SHA1" do
+      server = Signet::OAuth1::Server.new
+      expect(server.allowed_signature_methods).to eq ["HMAC-SHA1"]
+      expect(server.allowed_signature_methods).to be_frozen
+    end
+
+    it "accepts supported methods, accepts Sets, deduplicates, and isolates caller mutations" do
+      input = [+"HMAC-SHA1", "HMAC-SHA1", "PLAINTEXT"]
+      server = Signet::OAuth1::Server.new allowed_signature_methods: input
+      input << "RSA-SHA1"
+      input.first.replace "PLAINTEXT"
+
+      expect(server.allowed_signature_methods).to eq ["HMAC-SHA1", "PLAINTEXT"]
+      expect(server.allowed_signature_methods).to be_frozen
+      expect(server.allowed_signature_methods.all?(&:frozen?)).to be true
+
+      server.allowed_signature_methods = Set["RSA-SHA1"]
+      expect(server.allowed_signature_methods).to eq ["RSA-SHA1"]
+    end
+
+    [
+      nil,
+      [],
+      "HMAC-SHA1",
+      { "HMAC-SHA1" => true },
+      123,
+      [:HMAC_SHA1],
+      [nil],
+      [123],
+      [""],
+      ["hmac-sha1"],
+      [" HMAC-SHA1 "],
+      ["HMAC-SHA256"],
+      ["HMAC-SHA1", "RSA-SHA1"],
+      ["PLAINTEXT", "RSA-SHA1"],
+      ["HMAC-SHA1", "PLAINTEXT", "RSA-SHA1"]
+    ].each do |invalid_methods|
+      it "rejects #{invalid_methods.inspect} in initialize and setter" do
+        expect do
+          Signet::OAuth1::Server.new allowed_signature_methods: invalid_methods
+        end.to raise_error(ArgumentError)
+
+        server = Signet::OAuth1::Server.new
+        expect do
+          server.allowed_signature_methods = invalid_methods
+        end.to raise_error(ArgumentError)
+        expect(server.allowed_signature_methods).to eq ["HMAC-SHA1"]
+      end
+    end
+  end
+
+  shared_examples "enforces allowed signature methods" do |flow, expected_failure|
+    let(:expected_success) do
+      case flow
+      when :temporary
+        "oob"
+      when :token
+        {
+          client_credential:    Signet::OAuth1::Credential.new(client_key, client_secret),
+          temporary_credential: Signet::OAuth1::Credential.new(temp_key, temp_secret),
+          realm:                nil
+        }
+      when :resource
+        {
+          client_credential: Signet::OAuth1::Credential.new(client_key, client_secret),
+          token_credential:  Signet::OAuth1::Credential.new(token_key, token_secret),
+          realm:             nil
+        }
+      when :two_legged_resource
+        {
+          client_credential: Signet::OAuth1::Credential.new(client_key, client_secret),
+          token_credential:  nil,
+          realm:             nil
+        }
+      end
+    end
+
+    def attach_strict_callbacks server
+      [:client_credential, :temporary_credential, :token_credential,
+       :nonce_timestamp, :verifier].each do |name|
+        callback = double name.to_s
+        expect(callback).not_to receive(:call)
+        server.public_send "#{name}=", callback
+      end
+    end
+
+    context "with default allowlist" do
+      let(:server) { build_server }
+
+      it "accepts a valid HMAC-SHA1 request" do
+        req = build_request flow, signature_method: "HMAC-SHA1"
+        expect(authenticate(server, flow, req)).to eq expected_success
+      end
+
+      it "rejects a valid PLAINTEXT request without calling lookup or nonce callbacks" do
+        attach_strict_callbacks server
+        req = build_request flow, signature_method: "PLAINTEXT"
+        expect do
+          authenticate server, flow, req
+        end.to raise_error(NotImplementedError, "Unsupported signature method: PLAINTEXT")
+      end
+
+      it "rejects a valid RSA-SHA1 request without calling lookup or nonce callbacks" do
+        rsa_server = build_server secret: rsa_public_pem
+        attach_strict_callbacks rsa_server
+        req = build_request flow, signature_method: "RSA-SHA1", secret: rsa_private_pem
+        expect do
+          authenticate rsa_server, flow, req
+        end.to raise_error(NotImplementedError, "Unsupported signature method: RSA-SHA1")
+      end
+
+      it "rejects missing, blank, lowercase, whitespace-padded, and unknown methods" do
+        missing_req = rewrite_auth_params(build_request(flow, signature_method: "HMAC-SHA1")) do |pairs|
+          pairs.reject { |k, _v| k == "oauth_signature_method" }
+        end
+        expect do
+          authenticate server, flow, missing_req
+        end.to raise_error(NotImplementedError, "Unsupported signature method: ")
+
+        ["", "hmac-sha1", " HMAC-SHA1 ", "HMAC-SHA1\n", "HMAC-SHA256"].each do |bad_method|
+          req = rewrite_auth_params(build_request(flow, signature_method: "HMAC-SHA1")) do |pairs|
+            pairs.map { |k, v| k == "oauth_signature_method" ? [k, bad_method] : [k, v] }
+          end
+          expect do
+            authenticate server, flow, req
+          end.to raise_error(NotImplementedError, "Unsupported signature method: #{bad_method}")
+        end
+      end
+
+      it "rejects non-String oauth_signature_method values" do
+        [nil, 123, :HMAC_SHA1, ["HMAC-SHA1"]].each do |bad_method|
+          req = build_request flow, signature_method: "HMAC-SHA1"
+          allow(server).to receive(:verify_auth_header_components).and_return(
+            "oauth_signature_method" => bad_method
+          )
+          expect do
+            authenticate server, flow, req
+          end.to raise_error(NotImplementedError)
+        end
+      end
+
+      it "rejects duplicate oauth_signature_method parameters without invoking callbacks" do
+        [
+          'oauth_signature_method="PLAINTEXT"',
+          'oauth_signature_method="HMAC-SHA1"',
+          'OAUTH_SIGNATURE_METHOD="PLAINTEXT"',
+          'oauth%5Fsignature%5Fmethod="PLAINTEXT"'
+        ].each do |extra_param|
+          fresh_server = build_server
+          attach_strict_callbacks fresh_server
+          req = build_request flow, signature_method: "HMAC-SHA1"
+          req.headers["Authorization"] = "#{req.headers['Authorization']}, #{extra_param}"
+          expect do
+            authenticate fresh_server, flow, req
+          end.to raise_error(Signet::MalformedAuthorizationError, /Duplicate oauth_signature_method/)
+        end
+      end
+
+      it "rejects duplicate oauth_signature_method when disallowed appears first" do
+        req = build_request flow, signature_method: "HMAC-SHA1"
+        req.headers["Authorization"] = req.headers["Authorization"].sub(
+          "OAuth ", 'OAuth oauth_signature_method="PLAINTEXT", '
+        )
+        expect do
+          authenticate server, flow, req
+        end.to raise_error(Signet::MalformedAuthorizationError, /Duplicate oauth_signature_method/)
+      end
+
+      it "returns #{expected_failure.inspect} when oauth_signature is missing" do
+        req = rewrite_auth_params(build_request(flow, signature_method: "HMAC-SHA1")) do |pairs|
+          pairs.reject { |k, _v| k == "oauth_signature" }
+        end
+        expect(authenticate(server, flow, req)).to eq expected_failure
+      end
+    end
+
+    context "with PLAINTEXT explicitly allowed" do
+      it "accepts PLAINTEXT and rejects HMAC-SHA1 and RSA-SHA1 when only PLAINTEXT is allowed" do
+        server = build_server allowed_signature_methods: ["PLAINTEXT"]
+        expect(authenticate(server, flow, build_request(flow, signature_method: "PLAINTEXT"))).to eq expected_success
+        expect do
+          authenticate server, flow, build_request(flow, signature_method: "HMAC-SHA1")
+        end.to raise_error(NotImplementedError, "Unsupported signature method: HMAC-SHA1")
+        expect do
+          authenticate server, flow, build_request(flow, signature_method: "RSA-SHA1", secret: rsa_private_pem)
+        end.to raise_error(NotImplementedError, "Unsupported signature method: RSA-SHA1")
+      end
+
+      it "accepts both HMAC-SHA1 and PLAINTEXT when both are allowed" do
+        server = build_server allowed_signature_methods: ["HMAC-SHA1", "PLAINTEXT"]
+        expect(authenticate(server, flow, build_request(flow, signature_method: "HMAC-SHA1"))).to eq expected_success
+        expect(authenticate(server, flow, build_request(flow, signature_method: "PLAINTEXT"))).to eq expected_success
+      end
+    end
+
+    context "with RSA-SHA1 explicitly allowed" do
+      let(:rsa_server) { build_server secret: rsa_public_pem, allowed_signature_methods: ["RSA-SHA1"] }
+
+      it "accepts a valid RSA-SHA1 request verified with the stored public key PEM" do
+        req = build_request flow, signature_method: "RSA-SHA1", secret: rsa_private_pem
+        result = authenticate rsa_server, flow, req
+        if flow == :temporary
+          expect(result).to eq "oob"
+        else
+          expect(result[:client_credential]).to eq Signet::OAuth1::Credential.new(client_key, rsa_public_pem)
+        end
+      end
+
+      it "accepts a valid RSA-SHA1 request when the server stores the private key PEM" do
+        priv_server = build_server secret: rsa_private_pem, allowed_signature_methods: ["RSA-SHA1"]
+        req = build_request flow, signature_method: "RSA-SHA1", secret: rsa_private_pem
+        expect(authenticate(priv_server, flow, req)).to be_truthy
+      end
+
+      it "rejects HMAC-SHA1 and PLAINTEXT requests keyed with the RSA public key PEM" do
+        ["HMAC-SHA1", "PLAINTEXT"].each do |forged_method|
+          req = build_request flow, signature_method: forged_method, secret: rsa_public_pem
+          expect do
+            authenticate rsa_server, flow, req
+          end.to raise_error(NotImplementedError, "Unsupported signature method: #{forged_method}")
+        end
+      end
+
+      it "rejects an RSA-SHA1 request signed with a different private key" do
+        req = build_request flow, signature_method: "RSA-SHA1", secret: other_rsa_private_pem
+        expect(authenticate(rsa_server, flow, req)).to eq expected_failure
+      end
+
+      it "rejects invalid base64, newline-padded, or missing RSA-SHA1 signatures" do
+        ["not-valid-base64!", "", nil].each do |bad_sig|
+          req = rewrite_auth_params(build_request(flow, signature_method: "RSA-SHA1", secret: rsa_private_pem)) do |pairs|
+            if bad_sig.nil?
+              pairs.reject { |k, _v| k == "oauth_signature" }
+            else
+              pairs.map { |k, v| k == "oauth_signature" ? [k, bad_sig] : [k, v] }
+            end
+          end
+          expect(authenticate(rsa_server, flow, req)).to eq expected_failure
+        end
+
+        padded_req = rewrite_auth_params(
+          build_request(flow, signature_method: "RSA-SHA1", secret: rsa_private_pem)
+        ) do |pairs|
+          pairs.map { |k, v| k == "oauth_signature" ? [k, "#{v}\n"] : [k, v] }
+        end
+        expect(authenticate(rsa_server, flow, padded_req)).to eq expected_failure
+
+        wrapped_req = rewrite_auth_params(
+          build_request(flow, signature_method: "RSA-SHA1", secret: rsa_private_pem)
+        ) do |pairs|
+          pairs.map { |k, v| k == "oauth_signature" ? [k, v.scan(/.{1,60}/).join("\n")] : [k, v] }
+        end
+        expect(authenticate(rsa_server, flow, wrapped_req)).to eq expected_failure
+      end
+
+      it "rejects an RSA-SHA1 request when a signed request parameter is tampered" do
+        req = rewrite_auth_params(
+          build_request(flow, signature_method: "RSA-SHA1", secret: rsa_private_pem)
+        ) do |pairs|
+          pairs.map { |k, v| k == "oauth_nonce" ? [k, "#{v}tampered"] : [k, v] }
+        end
+        expect(authenticate(rsa_server, flow, req)).to eq expected_failure
+      end
+
+      it "fails closed for malformed, empty, non-RSA, or encrypted stored keys" do
+        ["", "not a key", "foo\0bar", @ec_public_pem, @encrypted_rsa_pem].each do |bad_key|
+          bad_server = build_server secret: bad_key, allowed_signature_methods: ["RSA-SHA1"]
+          req = build_request flow, signature_method: "RSA-SHA1", secret: rsa_private_pem
+          expect(authenticate(bad_server, flow, req)).to eq expected_failure
+        end
+      end
+    end
+  end
+
+  [
+    [:temporary, false],
+    [:token, nil],
+    [:resource, nil],
+    [:two_legged_resource, nil]
+  ].each do |flow, expected_failure|
+    describe "for #{flow} requests" do
+      include_examples "enforces allowed signature methods", flow, expected_failure
     end
   end
 end
