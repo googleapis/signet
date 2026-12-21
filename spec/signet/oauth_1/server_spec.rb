@@ -800,6 +800,23 @@ describe Signet::OAuth1::Server, "configured" do
         end
       end
 
+      it "rejects a changed POST form body when the Content-Type header name is lowercase" do
+        expect(Net::HTTP).not_to receive(:start)
+        req = sign_post_request headers: { "Content-Type" => "application/x-www-form-urlencoded" }
+        headers = [
+          ["Authorization", req["Authorization"]],
+          ["content-type", "application/x-www-form-urlencoded"]
+        ]
+        expect do
+          @server.authenticate_resource_request(
+            method:  "POST",
+            uri:     form_uri,
+            headers: headers,
+            body:    changed_body
+          )
+        end.to raise_error(Signet::MalformedAuthorizationError, missing_form_values_message)
+      end
+
       context "with a Faraday Hash body and non-canonical Content-Type" do
         def sign_hash_post_request content_type
           original_request = no_network_connection.build_request :post do |req|
