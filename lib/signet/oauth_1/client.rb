@@ -25,6 +25,9 @@ require "json"
 
 module Signet
   module OAuth1
+    # Requests use a dedicated Net::HTTP connection per operation by default.
+    # Pass <code>:connection</code> to customize the transport. The supplied
+    # connection must not follow redirects automatically.
     class Client
       ##
       # HTTP methods whose URL-encoded form bodies are signed and included in
@@ -599,12 +602,7 @@ module Signet
         verifications.each do |(key, _value)|
           raise ArgumentError, "#{key} was not set." unless send key
         end
-        options = {
-          signature_method:      "HMAC-SHA1",
-          additional_parameters: [],
-          realm:                 nil,
-          connection:            Faraday.default_connection
-        }.merge(options)
+        options = request_options options, additional_parameters: []
         method = :post
         parameters = ::Signet::OAuth1.unsigned_temporary_credential_parameters(
           client_credential_key: client_credential_key,
@@ -653,7 +651,8 @@ module Signet
       #     The Authorization realm.  See RFC 2617.
       #   - <code>:connection</code> -
       #     The HTTP connection to use.
-      #     Must be of type <code>Faraday::Connection</code>.
+      #     Must be a <code>Faraday::Connection</code> that does not automatically
+      #     follow redirects. Defaults to a dedicated Net::HTTP connection.
       #
       # @return [Signet::OAuth1::Credential] The temporary credential.
       #
@@ -664,7 +663,7 @@ module Signet
       #     }
       #   )
       def fetch_temporary_credential options = {}
-        options[:connection] ||= Faraday.default_connection
+        options = options_with_connection options
         request = generate_temporary_credential_request options
         request_env = request.to_env options[:connection]
         request_env[:request] ||= request
@@ -696,7 +695,8 @@ module Signet
       #     The Authorization realm.  See RFC 2617.
       #   - <code>:connection</code> -
       #     The HTTP connection to use.
-      #     Must be of type <code>Faraday::Connection</code>.
+      #     Must be a <code>Faraday::Connection</code> that does not automatically
+      #     follow redirects. Defaults to a dedicated Net::HTTP connection.
       #
       # @return [Signet::OAuth1::Credential] The temporary credential.
       #
@@ -735,11 +735,7 @@ module Signet
         verifications.each do |(key, _value)|
           raise ArgumentError, "#{key} was not set." unless send key
         end
-        options = {
-          signature_method: "HMAC-SHA1",
-          realm:            nil,
-          connection:       Faraday.default_connection
-        }.merge(options)
+        options = request_options options
         method = :post
         parameters = ::Signet::OAuth1.unsigned_token_credential_parameters(
           client_credential_key:    client_credential_key,
@@ -790,7 +786,8 @@ module Signet
       #     The Authorization realm.  See RFC 2617.
       #   - <code>:connection</code> -
       #     The HTTP connection to use.
-      #     Must be of type <code>Faraday::Connection</code>.
+      #     Must be a <code>Faraday::Connection</code> that does not automatically
+      #     follow redirects. Defaults to a dedicated Net::HTTP connection.
       #
       # @return [Signet::OAuth1::Credential] The token credential.
       #
@@ -799,7 +796,7 @@ module Signet
       #     :verifier => '12345'
       #   )
       def fetch_token_credential options = {}
-        options[:connection] ||= Faraday.default_connection
+        options = options_with_connection options
         request = generate_token_credential_request options
         request_env = request.to_env options[:connection]
         request_env[:request] ||= request
@@ -831,7 +828,8 @@ module Signet
       #     The Authorization realm.  See RFC 2617.
       #   - <code>:connection</code> -
       #     The HTTP connection to use.
-      #     Must be of type <code>Faraday::Connection</code>.
+      #     Must be a <code>Faraday::Connection</code> that does not automatically
+      #     follow redirects. Defaults to a dedicated Net::HTTP connection.
       #
       # @return [Signet::OAuth1::Credential] The token credential.
       #
@@ -879,11 +877,7 @@ module Signet
         verifications.each do |(key, _value)|
           raise ArgumentError, "#{key} was not set." unless send key
         end
-        options = {
-          signature_method: "HMAC-SHA1",
-          realm:            nil,
-          connection:       Faraday.default_connection
-        }.merge(options)
+        options = request_options options
 
         if options[:request].is_a? Faraday::Request
           request = options[:request]
@@ -992,7 +986,8 @@ module Signet
       #     The Authorization realm.  See RFC 2617.
       #   - <code>:connection</code> -
       #     The HTTP connection to use.
-      #     Must be of type <code>Faraday::Connection</code>.
+      #     Must be a <code>Faraday::Connection</code> that does not automatically
+      #     follow redirects. Defaults to a dedicated Net::HTTP connection.
       #
       # @example
       #   # Using Net::HTTP
@@ -1011,7 +1006,7 @@ module Signet
       #
       # @return [Array] The response object.
       def fetch_protected_resource options = {}
-        options[:connection] ||= Faraday.default_connection
+        options = options_with_connection options
         request = generate_authenticated_request options
         request_env = request.to_env options[:connection]
         request_env[:request] ||= request
@@ -1024,6 +1019,23 @@ module Signet
         raise ::Signet::AuthorizationError.new(
           message, request: request, response: response
         )
+      end
+
+      private
+
+      def request_options options, defaults = {}
+        { signature_method: "HMAC-SHA1", realm: nil }.merge(defaults).merge(options_with_connection(options))
+      end
+
+      # Fetch methods pass their connection through to the request generator.
+      # Standalone generators need their own default, too.
+      def options_with_connection options
+        return options if options[:connection]
+        connection = Faraday::Connection.new do |builder|
+          builder.request :url_encoded
+          builder.adapter :net_http
+        end
+        options.merge connection: connection
       end
     end
   end
