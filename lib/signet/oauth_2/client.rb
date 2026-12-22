@@ -1068,12 +1068,19 @@ module Signet
         parameters
       end
 
+      ##
+      # Fetches token credentials using a dedicated Net::HTTP connection by default.
+      # Pass <code>:connection</code> to use custom transport settings. The supplied
+      # connection must not follow redirects automatically.
+      #
+      # @param [Hash] options Options for the token request.
+      # @return [Hash] The token credentials.
       def fetch_access_token options = {}
         raise ArgumentError, "Missing token endpoint URI." if token_credential_uri.nil?
 
         options = deep_hash_normalize options
 
-        client = options[:connection] ||= Faraday.default_connection
+        client = options[:connection] ||= new_oauth2_connection
         url = Addressable::URI.parse token_credential_uri
         parameters = generate_access_token_request options
         if client.is_a? Faraday::Connection
@@ -1225,7 +1232,8 @@ module Signet
       #     The Authorization realm.  See RFC 2617.
       #   - <code>:connection</code> -
       #     The HTTP connection to use.
-      #     Must be of type <code>Faraday::Connection</code>.
+      #     Must be a <code>Faraday::Connection</code> that does not automatically
+      #     follow redirects. Defaults to a dedicated Net::HTTP connection.
       #
       # @example
       #   # Using Net::HTTP
@@ -1237,7 +1245,7 @@ module Signet
       def fetch_protected_resource options = {}
         options = deep_hash_normalize options
 
-        options[:connection] ||= Faraday.default_connection
+        options[:connection] ||= new_oauth2_connection
         request = generate_authenticated_request options
         request_env = request.to_env options[:connection]
         request_env[:request] ||= request
@@ -1253,6 +1261,14 @@ module Signet
       end
 
       private
+
+      # Faraday.new merges the application's default connection options, including its middleware.
+      def new_oauth2_connection
+        Faraday::Connection.new do |connection|
+          connection.request :url_encoded
+          connection.adapter :net_http
+        end
+      end
 
       ##
       # Check if URI is Google's postmessage flow (not a valid redirect_uri by spec, but allowed)
