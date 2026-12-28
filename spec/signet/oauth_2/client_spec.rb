@@ -13,6 +13,8 @@
 #    limitations under the License.
 require "spec_helper"
 require "signet/oauth_2/client"
+require "socket"
+require "timeout"
 require "base64"
 require "openssl"
 require "jwt"
@@ -752,39 +754,65 @@ describe Signet::OAuth2::Client, "configured for Google userinfo API" do
     stubs.verify_stubbed_calls
   end
 
-  it "should not modify Faraday.default_connection when using basic authorization" do
-    @client.client_id = "client-id-12345"
-    @client.client_secret = "client-key-12345"
-    @client.refresh_token = "54321"
-    expected_auth = "Basic #{Base64.strict_encode64("#{@client.client_id}:#{@client.client_secret}")}"
-    stubs = Faraday::Adapter::Test::Stubs.new do |stub|
-      stub.post("https://oauth2.googleapis.com/token") do |env|
-        expect(env[:body]).to eq("grant_type=refresh_token&refresh_token=#{@client.refresh_token}")
-        expect(env.request_headers["Authorization"]).to eq(expected_auth)
-        build_json_response(
-          "access_token"  => "12345",
-          "refresh_token" => "54321",
-          "expires_in"    => "3600"
-        )
+  context "without an explicit connection" do
+    before do
+      # The singleton, default options and default adapter are independent Faraday settings.
+      allow(Faraday).to receive(:default_connection).and_return(Faraday.new { |c| c.adapter :test })
+      # Resource requests replace default headers, so mark requests in middleware instead.
+      marker = Class.new(Faraday::Middleware) do
+        def call env
+          env.request_headers["X-Application"] = "unrelated"
+          @app.call env
+        end
       end
-      stub.get("https://example.com/resource") do |env|
-        expect(env.request_headers.key?("Authorization")).to be false
-        [200, {}, "ok"]
+      defaults = Faraday::ConnectionOptions.new(builder: Faraday::RackBuilder.new { |b| b.use marker })
+      allow(Faraday).to receive(:default_connection_options).and_return(defaults)
+      allow(Faraday).to receive(:default_adapter).and_return(:test)
+    end
+
+    def serve_once body
+      TCPServer.open("127.0.0.1", 0) do |server|
+        worker = Thread.new do
+          socket = server.accept
+          headers = socket.gets("\r\n\r\n")
+          request_body = socket.read(headers[/Content-Length: (\d+)/i, 1].to_i)
+          socket.write "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" \
+                       "Content-Length: #{body.bytesize}\r\nConnection: close\r\n\r\n#{body}"
+          [headers, request_body]
+        ensure
+          socket&.close
+        end
+        Timeout.timeout 5 do
+          yield "http://127.0.0.1:#{server.local_address.ip_port}"
+          worker.value
+        end
+      ensure
+        worker&.kill&.join
       end
     end
-    original_connection = Faraday.default_connection
-    test_connection = Faraday.new do |builder|
-      builder.adapter(:test, stubs)
+
+    it "fetches tokens without using the application's Faraday settings" do
+      @client.client_id = "test-client"
+      @client.client_secret = "test-secret"
+      @client.refresh_token = "test-refresh"
+      headers, body = serve_once JSON.generate(access_token: "test-access") do |url|
+        @client.token_credential_uri = "#{url}/token"
+        @client.fetch_access_token! use_basic_auth: true
+      end
+      expect(@client.access_token).to eq "test-access"
+      expect(body).to eq "grant_type=refresh_token&refresh_token=test-refresh"
+      expect(headers.lines).to include "Authorization: Basic #{Base64.strict_encode64('test-client:test-secret')}\r\n"
+      expect(headers).not_to include "X-Application"
     end
-    handlers_before = test_connection.builder.handlers.dup
-    begin
-      Faraday.default_connection = test_connection
-      @client.fetch_access_token!(use_basic_auth: true)
-      Faraday.get("https://example.com/resource")
-      expect(Faraday.default_connection.builder.handlers).to eq(handlers_before)
-      stubs.verify_stubbed_calls
-    ensure
-      Faraday.default_connection = original_connection
+
+    it "fetches protected resources without using the application's Faraday settings" do
+      @client.access_token = "test-access"
+      headers, = serve_once "{}" do |url|
+        response = @client.fetch_protected_resource uri: "#{url}/userinfo"
+        expect(response.status).to eq 200
+      end
+      expect(headers).to include "Authorization: Bearer test-access"
+      expect(headers).not_to include "X-Application"
     end
   end
 
