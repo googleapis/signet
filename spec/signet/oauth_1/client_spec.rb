@@ -12,6 +12,7 @@
 #    See the License for the specific language governing permissions and
 #    limitations under the License.
 require "spec_helper"
+require "base64"
 require "json"
 require "signet/oauth_1/client"
 require "addressable/uri"
@@ -596,6 +597,51 @@ describe Signet::OAuth1::Client, "configured" do
         :body   => 42
       )
     end).to raise_error(TypeError)
+  end
+
+  describe "connection selection" do
+    let(:stubs) do
+      Faraday::Adapter::Test::Stubs.new do |stub|
+        stub.post("/temporary_credentials") { [200, {}, "oauth_token=temporary&oauth_token_secret=test"] }
+        stub.post("/token_credentials") { [200, {}, "oauth_token=access&oauth_token_secret=test"] }
+        stub.get("/photos") { [200, {}, "photos"] }
+      end
+    end
+
+    let(:connection) { Faraday.new { |builder| builder.adapter :test, stubs } }
+
+    def expect_successful_fetches options
+      expect(@client.fetch_temporary_credential(options).key).to eq "temporary"
+      expect(@client.fetch_token_credential(options).key).to eq "access"
+      expect(@client.fetch_protected_resource(options).body).to eq "photos"
+      stubs.verify_stubbed_calls
+    end
+
+    it "generates requests without consulting Faraday's global connection or options" do
+      expect(Faraday).not_to receive(:default_connection)
+      expect(Faraday).not_to receive(:default_connection_options)
+      @client.generate_temporary_credential_request
+      @client.generate_token_credential_request verifier: "test"
+      @client.generate_authenticated_request uri: "https://photos.example.net/photos"
+    end
+
+    it "uses an explicit connection without constructing a fallback" do
+      options = { connection: connection, verifier: "test", uri: "https://photos.example.net/photos" }.freeze
+      expect(Faraday).not_to receive(:default_connection)
+      expect(Faraday::Connection).not_to receive(:new)
+      expect_successful_fetches options
+    end
+
+    it "selects one connection per fetch without storing it in the caller's options" do
+      options = { verifier: "test", uri: "https://photos.example.net/photos" }.freeze
+      # Exercise the real connection builder, substituting only the network adapter.
+      allow(Faraday::Adapter::NetHttp).to receive(:new).and_return(connection.app)
+      allow(Faraday).to receive(:default_adapter).and_return(:test)
+      expect(Faraday::Connection).to receive(:new).exactly(3).times.and_call_original
+      expect(Faraday::Request::UrlEncoded).to receive(:new).exactly(3).times.and_call_original
+
+      expect_successful_fetches options
+    end
   end
 
   it "should correctly fetch the temporary credentials" do
